@@ -658,6 +658,10 @@ class SpeechToCmd(Node):
         self.get_logger().info(f"stop_speech enable: {self.stop_enable}, words: {self.stop_words}, code: {self.stop_code}")
         self.publisher_quiet = self.create_publisher(String, "/GDH_quiet", 1)
 
+        # [2026-11-04] 명령별 인식 소리 (예: BYE -> "@play farewell"). 없는 명령은 기존 "@play notify"
+        self.cmd_sounds = {str(k): str(v) for k, v in (conf['STT'].get('cmd_sounds') or {}).items() if v}
+        self.get_logger().info(f"cmd_sounds: {self.cmd_sounds}")
+
         # [2026-10-30] 음성 인식 결과 콘솔 출력 (console_stt)
         global CONSOLE_PRINT
         CONSOLE_PRINT = bool(conf['STT'].get('console_print', True))
@@ -744,8 +748,11 @@ class SpeechToCmd(Node):
                 if self.dialog_mode:
                     self.dialog_last_time = time.time()
 
-                # 명령 매칭 키: 한글만 남김 (공백·숫자·문장부호 제거)
-                stt_key = re.sub(r'[^가-힣]+', '', stt_result)
+                # ETRI 장소의 숫자 표기를 한글 명령 키로 통일한다.
+                stt_key = re.sub(r'[^가-힣0-9]+', '', stt_result)
+                for spoken, numeral in (("3층", "삼층"), ("1동", "일동")):
+                    stt_key = stt_key.replace(spoken, numeral)
+                stt_key = re.sub(r"[0-9]+", "", stt_key)
                 stt_key = stt_key.replace("차자", "찾아")
                 stt_key = stt_key.replace("차장", "찾아")
                 stt_key = stt_key.replace("쳐자", "찾아")
@@ -783,8 +790,10 @@ class SpeechToCmd(Node):
                 if stt_key in self.commands:
                     self.get_logger().info("matched and play!")
                     # 인식 알림음: recognized.ogg 대신 TTS 서버에 효과음 재생 요청
-                    self._speak("@play notify")
+                    # self._speak("@play notify")   # [2026-11-04] 원본
                     info = self.commands[stt_key]
+                    # [2026-11-04] cmd_sounds 에 있는 명령은 알림음 대신 그 소리 (u-pc 에서 재생, 새 @play 가 앞 소리를 끊으므로 하나만)
+                    self._speak(self.cmd_sounds.get(info["usr_cmd"], "@play notify"))
 
                     # [2026-10-06] UserCommand에 없는 명령은 발행하지 않음
                     # (기본값 NONE=0 은 usr_cmd에서 GO_FORWARD=0 과 같아 전진 명령으로 오인됨)

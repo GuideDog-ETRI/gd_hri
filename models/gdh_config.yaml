@@ -143,6 +143,12 @@ STT:
     enable: True      # [2026-10-30] TTS 서버(192.168.2.12) @quiet 적용 완료 (09:52 재시작, tts_quiet_report_261030.md). False 면 "조용히 해" 무시
     words: ["조용히해", "조용히하세요", "조용히좀해"]   # 공백 무시, 인식 문장에 들어 있으면 정지 (호출어·군말이 붙어도 됨)
     code: "@quiet"
+  # [2026-11-04] 명령별 인식 소리: 명령 이름(audio_cmd_list.txt 둘째 칸) -> TTS 서버(192.168.2.12)에 보낼 코드.
+  #   여기 없는 명령은 기존대로 "@play notify"(띨링). 파일은 u-pc ~/Music (확장자 생략 가능), u-pc 스피커로 재생.
+  #   u-pc music_player 는 새 @play 를 받으면 재생 중인 소리를 끊으므로 알림음 대신 이 소리 하나만 보냄.
+  #   되돌리려면 이 항목을 지우거나 cmd_sounds: {} 로
+  cmd_sounds:
+    BYE: "@play farewell"   # "에디야 잘가" / "잘가" -> u-pc ~/Music/farewell.mp3
   use_trigger_word: True
   trigger_word: "에디야"
   # [2026-10-06] 대화 모드: start_words 로 시작, end_words 로 종료 (트리거 단어 없이도 인식, 공백 무시).
