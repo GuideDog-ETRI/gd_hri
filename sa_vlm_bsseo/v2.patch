@@ -1,0 +1,210 @@
+--- a/tools/mtmd/guidedog-cli.cpp
++++ b/tools/mtmd/guidedog-cli.cpp
+@@ -1,3 +1,7 @@
++#include <fstream>
++#include <iostream>
++#include <chrono>
++using Clock=std::chrono::steady_clock; static Clock::time_point started; static double first_ms,send_ms; static double sentence_ms; static int sends; static std::string first_tag;  static int token_count; static double elapsed_ms(){return std::chrono::duration<double,std::milli>(Clock::now()-started).count();}
+ // Guidedog ZMQ server built on the mtmd (multimodal) API.
+ //
+ // Receives frames from cam_server (ZMQ PUB on tcp://*:5555), runs the
+@@ -264,7 +268,7 @@
+ }
+
+ static void generate_and_publish(gd_context & ctx, const guidedog_opts & g,
+-                                 zmq::socket_t & pub, int n_predict) {
++                                 zmq::socket_t & pub, int n_predict, zmq::socket_t& sink) {
+     struct tag_info { std::string open, close; bool enabled; float rate; };
+     const std::vector<tag_info> tags = {
+         {"<dest_desc>",  "</dest_desc>",  g.en_dest,  g.r_dest },
+@@ -276,6 +280,28 @@
+     std::vector<bool> sent(tags.size(), false);
+     std::string response;
+
++    const bool streaming = std::getenv("SENTENCE_STREAM") != nullptr;
++    size_t offset = 0;
++    std::string received;
++    auto emit = [&](size_t end) {
++        const auto part = response.substr(offset, end-offset);
++        if (part.find_first_not_of(" \t\r\n") == std::string::npos) return;
++        const float speed = g.r_rec;
++        std::vector<char> data(sizeof(float)+part.size());
++        std::memcpy(data.data(), &speed, sizeof(float));
++        std::memcpy(data.data()+sizeof(float), part.data(), part.size());
++        if (!pub.send(zmq::message_t(data.data(),data.size()),zmq::send_flags::none))
++            throw std::runtime_error("send failed");
++        if (sends++ == 0) {
++            send_ms = elapsed_ms();
++            first_tag = streaming ? "sentence" : "fallback";
++        }
++        zmq::message_t msg;
++        if (!sink.recv(msg) || msg.size()!=data.size() || std::memcmp(msg.data(),data.data(),data.size()))
++            throw std::runtime_error("payload mismatch");
++        received.append(static_cast<const char*>(msg.data())+sizeof(float),part.size());
++        offset = end;
++    };
+     for (int i = 0; i < n_predict && g_is_generating && !g_is_interrupted; i++) {
+         llama_token tok = common_sampler_sample(ctx.smpl, ctx.lctx, -1);
+         common_sampler_accept(ctx.smpl, tok, true);
+@@ -284,47 +310,19 @@
+         }
+
+         const std::string piece = common_token_to_piece(ctx.lctx, tok);
+-        response += piece;
+-        LOG("%s", piece.c_str());
+-        fflush(stdout);
+
+-        bool stop = false;
+-        for (size_t t = 0; t < tags.size(); t++) {
+-            if (sent[t]) continue;
+-            const size_t cp = response.find(tags[t].close);
+-            if (cp == std::string::npos) continue;
+-            const size_t op = response.find(tags[t].open);
+-            if (op == std::string::npos) continue;
+-
+-            const size_t cs = op + tags[t].open.size();
+-            const std::string content = response.substr(cs, cp - cs);
+-            sent[t] = true;
+-            // per-sentence TTS speed = tags[t].rate (set via --<tag>-desc-rate).
+-            // rate <= 0 means "mute": don't send this sentence to TTS at all.
+-            const bool send_to_tts = tags[t].enabled && tags[t].rate > 0.0f && !content.empty();
+-            LOG_INF("\n[parse] %s -> \"%s\" (rate=%.1f, tts=%s)\n",
+-                    tags[t].open.c_str(), content.c_str(), tags[t].rate,
+-                    send_to_tts ? "send" : (tags[t].rate <= 0.0f ? "skip(rate=0)" : "off"));
+-
+-            if (send_to_tts) {
+-                const float rate = tags[t].rate;
+-                std::vector<char> buf(sizeof(float) + content.size());
+-                std::memcpy(buf.data(), &rate, sizeof(float));
+-                std::memcpy(buf.data() + sizeof(float), content.data(), content.size());
+-                try {
+-                    pub.send(zmq::message_t(buf.data(), buf.size()), zmq::send_flags::none);
+-                    LOG_INF("[pub] %s sent (rate=%.1f)\n", tags[t].open.c_str(), rate);
+-                } catch (const std::exception & e) {
+-                    LOG_ERR("[pub] %s send failed: %s\n", tags[t].open.c_str(), e.what());
+-                }
+-            }
+-            if (tags[t].close == "</recommend>") {
+-                LOG_INF("[stop] </recommend> parsed, ending generation\n");
+-                stop = true;
+-            }
++        if (token_count++ == 0) first_ms = elapsed_ms();
++        size_t old = response.size();
++        response += piece;
++        for (size_t j = std::max(size_t(3),old); j < response.size(); ++j) {
++            if (response[j]!='.' && response[j]!='!' && response[j]!='?') continue;
++            const unsigned char *p = reinterpret_cast<const unsigned char*>(response.data()+j-3);
++            if (p[0]<0xea || p[0]>0xed || (p[1]&192)!=128 || (p[2]&192)!=128) continue;
++            int cp = ((p[0]&15)<<12) | ((p[1]&63)<<6) | (p[2]&63);
++            if (cp<0xac00 || cp>0xd7a3) continue;
++            if (sentence_ms<0) sentence_ms = elapsed_ms();
++            if (streaming) emit(j+1);
+         }
+-        if (stop) break;
+-
+         common_batch_clear(ctx.batch);
+         common_batch_add(ctx.batch, tok, ctx.n_past++, {0}, true);
+         if (llama_decode(ctx.lctx, ctx.batch)) {
+@@ -333,31 +331,14 @@
+         }
+     }
+
+-    // plain-text fallback: a model fine-tuned to emit prose (no <recommend>...</recommend>
+-    // tags) would otherwise produce zero TTS. If generation ended without any recognized
+-    // tag, speak the whole response as a single "recommend" utterance (rate = g.r_rec).
+-    bool any_parsed = false;
+-    for (bool s : sent) any_parsed = any_parsed || s;
+-    if (!any_parsed && g.en_rec && g.r_rec > 0.0f) {
+-        const size_t b = response.find_first_not_of(" \t\r\n");
+-        const size_t e = response.find_last_not_of(" \t\r\n");
+-        const std::string content =
+-            (b == std::string::npos) ? std::string() : response.substr(b, e - b + 1);
+-        if (!content.empty()) {
+-            const float rate = g.r_rec;
+-            std::vector<char> buf(sizeof(float) + content.size());
+-            std::memcpy(buf.data(), &rate, sizeof(float));
+-            std::memcpy(buf.data() + sizeof(float), content.data(), content.size());
+-            LOG_INF("\n[parse] (no tags) plain-text fallback -> \"%s\" (rate=%.1f)\n",
+-                    content.c_str(), rate);
+-            try {
+-                pub.send(zmq::message_t(buf.data(), buf.size()), zmq::send_flags::none);
+-                LOG_INF("[pub] plain-text fallback sent (rate=%.1f)\n", rate);
+-            } catch (const std::exception & e) {
+-                LOG_ERR("[pub] plain-text fallback send failed: %s\n", e.what());
+-            }
+-        }
+-    }
++
++    emit(response.size());
++    if (!sends || received != response.substr(0,offset) ||
++        response.find_first_not_of(" \t\r\n", offset)!=std::string::npos)
++        throw std::runtime_error("response mismatch");
++    static std::ofstream answers("answers.bin",std::ios::binary);
++    answers << response << char(0);
++
+ }
+
+ int main(int argc, char ** argv) {
+@@ -402,39 +383,21 @@
+
+     zmq::context_t zctx(1);
+     zmq::socket_t sub(zctx, zmq::socket_type::sub);
+-    sub.connect(g.sub_endpoint);
+-    sub.set(zmq::sockopt::subscribe, "");
+-    sub.set(zmq::sockopt::rcvtimeo, 1000); // wake ~1s while idle so Ctrl-C is handled
+-    zmq::socket_t pub(zctx, zmq::socket_type::push);
+-    pub.connect(g.pub_endpoint);
+-
+-    LOG_INF("guidedog ZMQ server: SUB %s  ->  PUB %s\n", g.sub_endpoint.c_str(), g.pub_endpoint.c_str());
+-    LOG_INF("waiting for frames...\n");
+-
+-    while (!g_is_interrupted) {
+-        int w = 0, h = 0;
+-        float gx = 0.f, gy = 0.f;
+-        double ts = 0.0;
+-        std::vector<unsigned char> rgb;
+-        std::string custom_prompt;
+-
+-        // block for the next frame, then drop the backlog and keep only the most
+-        // recent one — inference is slower than the camera, so stale frames are skipped.
+-        if (recv_one(sub, zmq::recv_flags::none, w, h, gx, gy, ts, rgb, custom_prompt) != 1) {
+-            continue;
+-        }
+-        int dropped = 0;
+-        while (recv_one(sub, zmq::recv_flags::dontwait, w, h, gx, gy, ts, rgb, custom_prompt) == 1) {
+-            dropped++;
+-        }
+-        if (dropped > 0) {
+-            LOG_INF("[drop] skipped %d stale frame(s), using latest\n", dropped);
+-        }
+-        const double now = std::chrono::duration<double>(
+-            std::chrono::system_clock::now().time_since_epoch()).count();
+-        LOG_INF("\n[frame] %dx%d  goal=(%.5f, %.5f)  ts=%s  age=%.3fs\n",
+-                w, h, gx, gy, fmt_timestamp(ts).c_str(), now - ts);
+
++    zmq::socket_t pub(zctx, zmq::socket_type::push);
++    zmq::socket_t sink(zctx,zmq::socket_type::pull); sink.bind("tcp://127.0.0.1:*"); pub.connect(sink.get(zmq::sockopt::last_endpoint)); std::ofstream metrics("metrics.csv");
++    metrics<<"index,first_token_ms,total_ms,tokens,first_send_ms,messages,first_tag,sentence_ms"<<std::endl;
++    for(int index=-1;index<100;index++){
++        int w=640,h=448;
++        float gx=.5f,gy=.75f;
++        std::ifstream pf("/trial/" + std::string(std::getenv("GDH_MODE")) + "/prompt.txt"); std::string custom_prompt((std::istreambuf_iterator<char>(pf)),{}); if(custom_prompt.empty())return 8;
++        std::vector<unsigned char> rgb(w*h*3);
++        std::cin.seekg(std::max(index,0)*rgb.size());
++        if(!std::cin.read((char*)rgb.data(),rgb.size()))return 5;
++        token_count=0;
++        first_ms=-1;send_ms=-1;sentence_ms=-1;sends=0;first_tag="none";
++        started=Clock::now();
++        LOG_INF("CASE %d\n",index);
+         // choose prompt: ZMQ custom prompt overrides; otherwise -p with (x, y) substituted
+         std::string prompt = custom_prompt;
+         if (prompt.empty()) {
+@@ -458,7 +421,7 @@
+         if (ctx.eval_user(msg)) {
+             continue;
+         }
+-        generate_and_publish(ctx, g, pub, n_predict);
++        generate_and_publish(ctx, g, pub, n_predict, sink); metrics<<index<<","<<first_ms<<","<<elapsed_ms()<<","<<token_count<<","<<send_ms<<","<<sends<<","<<first_tag<<","<<sentence_ms<<std::endl;
+         g_is_generating = false;
+         LOG("\n");
+     }
